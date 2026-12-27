@@ -22,6 +22,7 @@ function Stop-Tools {
         ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match '\\(AppGrid|WindowMagic)\.ps1"')) })
     $all | Where-Object Name -eq 'wscript.exe' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $rest = @($all | Where-Object Name -ne 'wscript.exe' | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+    if (Test-Path $folder) { foreach ($t in $tools.Keys) { Set-Content (Join-Path $folder "$t.quit") '' } }   # tells start.js that this is on purpose
     foreach ($p in $rest) { foreach ($t in $p.Threads) { $null = [MacMagic.Win]::PostThreadMessageW($t.Id, 0x12, [IntPtr]::Zero, [IntPtr]::Zero) } }
     foreach ($p in $rest) { if (-not $p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
 }
@@ -109,8 +110,10 @@ foreach ($b in $builds) {
 Write-Host 'Setting up Windows...'
 Invoke-Look
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+Remove-Item "$folder\*.quit" -ErrorAction SilentlyContinue
 foreach ($t in $tools.Keys) {
-    $run = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument "//B //E:JScript `"$folder\start.js`" $t"
+    # The program itself first, as that is the quickest after signing in. start.js only steps in when it does not run.
+    $run = (New-ScheduledTaskAction -Execute "$folder\$t.exe" -Argument 'task'), (New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" -Argument "//B //E:JScript `"$folder\start.js`" $t after")
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 4
     $null = Register-ScheduledTask $tools[$t] -Action $run -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $me) -Settings $set -Description "Starts $($tools[$t]) when you sign in." -Force
     Start-ScheduledTask $tools[$t]

@@ -13,6 +13,10 @@ function log(text, fresh) {
 function ready() {
     try { return Number(files.GetFile(program).DateLastModified) === Number(files.GetFile(script).DateLastModified); } catch (e) { return false; }
 }
+// Runs again after the task's direct start of the program, to pick up from there if that failed. Not after the user chose Quit.
+var quit = false;
+if (WScript.Arguments.length > 1) try { var mark = files.GetFile(base + ".quit"); quit = new Date() - new Date(mark.DateLastModified) < 60000; mark.Delete(); } catch (e) { }
+if (quit) WScript.Quit(0);
 log("starting", true);
 for (var tries = 1; tries <= 120; tries++) {
     var code, quick = tries <= 5 && ready();

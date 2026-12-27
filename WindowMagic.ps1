@@ -298,13 +298,14 @@ public class Lights {
         if (s.Far > 0) known[name] = s; else if (known.TryGetValue(name, out k)) return k;
         return s;
     }
+    static bool Named(IntPtr h, string name) { int id; GetWindowThreadProcessId(h, out id); try { using (Process p = Process.GetProcessById(id)) return p.ProcessName == name; } catch (ArgumentException) { return false; } }   // just ended
     Strip Measure(IntPtr h, bool sure) {
         Box f = Frame(h); Strip s; long key = ((long)GetWindowLong(h, -16) << 32) | (long)GetDpiForWindow(h) << 1 | (IsZoomed(h) ? 1L : 0);
         int y = f.T + (int)(12 * zoom);
         if (strips.TryGetValue(h, out s) && s.Key == key && (s.Far > 0 ? !sure || !s.Plain && Hit(h, f.R - (s.L[2] + s.R[2]) / 2, y) == 20 : s.Tries > 30 || !sure)) return s;
-        Strip old = s; s = new Strip { Key = key, Tries = old != null && old.Key == key ? old.Tries + 1 : 0 };
+        Strip old = s; bool same = old != null && old.Key == key; s = new Strip { Key = key, Tries = same && old.Far == 0 ? old.Tries + 1 : 0 };   // only counts failures in a row
         int[] codes = { 8, 9, 20 }, bar = new int[35]; int gap = 0; bar[0] = 140; IntPtr done;
-        SendMessageTimeoutW(h, 0x33F, IntPtr.Zero, bar, 2, 60, out done);
+        if (SendMessageTimeoutW(h, 0x33F, IntPtr.Zero, bar, 2, 60, out done) == IntPtr.Zero && same) { if (old.Far > 0) return old; s.Tries = old.Tries; }   // no answer means busy, not that the buttons are gone
         for (int i = 0; i < 3; i++) {
             int part = i == 2 ? 5 : i + 2, at = 11 + 4 * part; if ((bar[5 + part] & 0x18000) != 0 || bar[at + 2] - bar[at] < 8) continue;   // not there
             s.L[i] = f.R - bar[at]; s.R[i] = Math.Max(0, f.R - bar[at + 2]); s.High = bar[at + 3] - f.T;
@@ -321,6 +322,12 @@ public class Lights {
             int one = (int)Math.Round(46 * GetDpiForWindow(h) / 96.0);
             for (int i = c.R - c.L > 2 * one ? 0 : 2; i < 3; i++) { s.R[i] = (2 - i) * one; s.L[i] = s.R[i] + one; }
             s.High = o.T + c.B - f.T; s.Locked = plain = true;
+        }
+        // shortcut: Docker Desktop never says where its buttons are, so they are written down here, measure again if an update moves them
+        if (!plain && s.L[2] == 0 && (GetWindowLong(h, -16) & 0x30000) == 0x30000 && Named(h, "Docker Desktop")) {
+            double one = GetDpiForWindow(h) / 96.0; int[] at = { 146, 100, 54, 8 };
+            for (int i = 0; i < 3; i++) { s.L[i] = (int)Math.Round(at[i] * one); s.R[i] = (int)Math.Round(at[i + 1] * one); }
+            s.High = (int)Math.Round(64 * one); plain = true;
         }
         // An app that is still loading answers with half a button, or with only some of them.
         bool half = s.L[0] == 0 && (GetWindowLong(h, -16) & 0x20000) != 0 && s.Tries < 8;
@@ -362,8 +369,8 @@ public class Lights {
         if ((Top ?? Low) != null && h.Equals(Of)) return;
         // Just above its own window, and below whatever covers that.
         IntPtr above = GetWindow(h, 3); bool top = (GetWindowLong(h, -20) & 8) != 0;
-        // Task Manager has a hidden helper window above it, and Windows refuses to put anything next to that one.
-        while (s.Locked && above != IntPtr.Zero && above != d.Handle && !WindowMagic.Seen(above)) above = GetWindow(above, 3);
+        // Task Manager has a hidden helper window above it, and Windows refuses to put anything next to that one. Other apps can have them too.
+        while (above != IntPtr.Zero && above != d.Handle && !WindowMagic.Seen(above)) above = GetWindow(above, 3);
         if (d.On && above == d.Handle && d.Place == at) return;
         int keep = above == d.Handle ? 4 : 0;
         if (above == IntPtr.Zero || !top && (GetWindowLong(above, -20) & 8) != 0) above = top ? new IntPtr(-1) : IntPtr.Zero;
@@ -458,7 +465,7 @@ public class Dock {
     }
     void Shape() {
         IntPtr h = FindWindowW("Shell_TrayWnd", null); Box b, now, tray; if (h == IntPtr.Zero) shape = ""; if (h == IntPtr.Zero || !GetWindowRect(h, out b)) return;
-        if (h != bar || frame == null) { bar = h; shape = ""; clock = Inside(h, "TrayNotifyWnd"); frame = AutomationElement.FromHandle(Inside(h, "Windows.UI.Input.InputSite.WindowClass")).FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "TaskbarFrame")); }
+        if (h != bar || frame == null || clock == IntPtr.Zero) { bar = h; shape = ""; clock = Inside(h, "TrayNotifyWnd"); frame = AutomationElement.FromHandle(Inside(h, "Windows.UI.Input.InputSite.WindowClass")).FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "TaskbarFrame")); }
         if (frame == null || b.R - b.L < b.B - b.T || !GetWindowRect(clock, out tray)) return;
         double left = double.MaxValue, right = 0; List<double[]> parts = new List<double[]>();
         foreach (AutomationElement e in frame.FindAll(TreeScope.Children, Condition.TrueCondition)) {
@@ -932,12 +939,14 @@ $code += @"
 
 public static class Program {
     [STAThread] public static void Main() {
+        string[] args = Environment.GetCommandLineArgs(); string me = System.Reflection.Assembly.GetExecutingAssembly().Location;
+        if (args.Length > 1 && args[1] == "task" && System.IO.File.GetLastWriteTimeUtc(me) != System.IO.File.GetLastWriteTimeUtc(System.IO.Path.ChangeExtension(me, "ps1"))) return;   // start.js builds it again
         using (Mutex one = new Mutex(false, @"Local\WindowMagic")) {
             try { if (!one.WaitOne(0)) return; } catch (AbandonedMutexException) { }
             WindowMagic.Prepare();
             WindowMagic magic = new WindowMagic($Duration); Dock dock = $("$Dock".ToLower()) ? new Dock() : null;
             NotifyIcon tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "Window Magic", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
-            tray.ContextMenuStrip.Items.Add("Quit Window Magic", null, delegate { Application.Exit(); });
+            tray.ContextMenuStrip.Items.Add("Quit Window Magic", null, delegate { try { System.IO.File.WriteAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WindowMagic.quit"), ""); } catch (Exception) { } Application.Exit(); });
             try { Application.Run(); } finally { magic.Stop(); if (dock != null) dock.Stop(); tray.Dispose(); }
         }
     }

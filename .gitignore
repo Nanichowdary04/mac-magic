@@ -1,5 +1,6 @@
 *.exe
 *.log
+*.quit
 *.icons
 *.extra
 *.txt

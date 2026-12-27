@@ -284,6 +284,9 @@ public class Dock1 : Window {
     readonly Canvas sides = new Canvas(); readonly RectangleGeometry[] cuts = { new RectangleGeometry(new Rect(), 13, 13), new RectangleGeometry(new Rect(), 13, 13) };
     readonly Rectangle glow = new Rectangle { RadiusX = 8, RadiusY = 8, Height = 42, Fill = Brushes.White, Opacity = 0 };
     volatile Spot[] spots = new Spot[0]; string drawn = "", names = ""; int copies, blank;   // the two corners of the taskbar
+    // Dragging an icon: the mouse's thread writes from and mouse, everything else belongs to the window's thread.
+    int from = -1; volatile int mouse; Icon1 loose; bool held; double grip; long quiet;
+    bool Busy { get { return held || clock.ElapsedMilliseconds < quiet; } }
     public Dock1(Func<string, BitmapSource> find, Action<string> missing, Action tick) {
         this.find = find; this.missing = missing; this.tick = tick;
         Title = "App Grid Dock"; WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent; ShowInTaskbar = false; ShowActivated = false; Topmost = true; ResizeMode = ResizeMode.NoResize; IsHitTestVisible = false; Focusable = false;
@@ -301,11 +304,12 @@ public class Dock1 : Window {
     public void Begin(ImageSource paper) {
         AppDomain.CurrentDomain.ProcessExit += delegate { Clear(FindWindowW("Shell_TrayWnd", null), false); };
         Show(); glass.Source = paper; SetWinEventHook(3, 3, IntPtr.Zero, told, 0, 0, 2); SetWinEventHook(0x16, 0x17, IntPtr.Zero, told, 0, 0, 2); SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, told, 0, 0, 2); SetWinEventHook(0x8001, 0x8004, IntPtr.Zero, told, 0, 0, 2);
-        int n = 0; DispatcherTimer t = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Normal, delegate { Check(); Sides(); if (soon > 0 || n % 20 == 0) { if (soon > 0) soon--; Read(); } if (++n % 40 == 0) tick(); }, Dispatcher); t.Start(); Read();
+        int n = 0; DispatcherTimer t = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Normal, delegate { if (!held) { Check(); Sides(); } if (soon > 0 || icons.Count == 0 || n % 20 == 0) { if (soon > 0) soon--; Read(); } if (++n % 40 == 0) tick(); }, Dispatcher); t.Start(); Read();
     }
     public void Paper(ImageSource s) { glass.Source = s; }
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(int what, int x, int y, int data, UIntPtr extra);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     public Spot Button(string id) { Icon1 i = icons.FirstOrDefault(o => id.Equals(o.At.Id, StringComparison.OrdinalIgnoreCase)); return i == null ? null : i.At; }
     public void RightClick(Spot s) { SetCursorPos((int)((s.L + s.R) / 2 * k), top + 20); mouse_event(8, 0, 0, 0, UIntPtr.Zero); mouse_event(16, 0, 0, 0, UIntPtr.Zero); }
     public void Again() { foreach (Icon1 i in icons) i.Known = false; Read(); }
@@ -331,13 +335,33 @@ public class Dock1 : Window {
     // Called for every mouse move and click, on the mouse's own thread, so it only takes notes.
     public void Mouse(int what, int x, int y) {
         int at = -1; double[][] now = places; if (shown && y >= top) for (int i = 0; i < now.Length; i++) if (x >= now[i][0] && x < now[i][1]) at = i;
+        mouse = x; if (what != 0x200) from = what == 0x201 && at >= 0 ? x : -1;
+        else if (from >= 0 && Math.Abs(x - from) > SystemParameters.MinimumHorizontalDragDistance * k) { int f = from; from = -1; Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(delegate { Grab(f); })); }
         if (at == hot && (at < 0 || what == 0x200)) return; hot = at;
         Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(delegate {
-            if (what != 0x200) Check(); if (at < 0) { glow.Opacity = 0; return; }
+            if (what != 0x200) Check(); if (at < 0 || held) { glow.Opacity = 0; return; }
             glow.Width = (now[at][1] - now[at][0]) / k; Canvas.SetLeft(glow, now[at][0] / k); glow.Opacity = what == 0x201 ? 0.26 : 0.13;
         }));
     }
+    void Grab(int x) {
+        Icon1 i = icons.FirstOrDefault(o => o.At.App && x >= o.At.L * k && x < o.At.R * k); if (i == null || !shown || held) return;
+        loose = i; held = true; grip = x / k - i.At.L; glow.Opacity = 0; Panel.SetZIndex(i.Whole, 1); Wake();
+    }
+    // Windows finishes its own move first, then the true order is read twice.
+    void Let() { held = false; quiet = clock.ElapsedMilliseconds + 250; soon = 2; Panel.SetZIndex(loose.Whole, 0); }
+    // Moves the held app past every neighbour whose middle it has crossed. Start, search and the like stay where they are.
+    public static bool Slide(List<Spot> all, Spot held, double middle) {
+        int n = all.IndexOf(held); bool moved = false;
+        while (n > 0 && all[n - 1].App && middle < (all[n - 1].L + all[n - 1].R) / 2) { Swap(all, --n); moved = true; }
+        while (n + 1 < all.Count && all[n + 1].App && middle > (all[n + 1].L + all[n + 1].R) / 2) { Swap(all, n++); moved = true; }
+        return moved;
+    }
+    static void Swap(List<Spot> all, int n) {
+        Spot a = all[n], b = all[n + 1]; double l = a.L, r = b.R, wa = a.R - a.L, wb = b.R - b.L;
+        b.L = l; b.R = l + wb; a.L = r - wa; a.R = r; all[n] = b; all[n + 1] = a;
+    }
     void Read() {
+        if (Busy) { soon = 2; return; }
         if (Interlocked.Exchange(ref reading, 1) == 1) { soon = Math.Max(soon, 1); return; }
         ThreadPool.QueueUserWorkItem(delegate {
             List<Spot> got = null, side = new List<Spot>(); int y = 0;
@@ -355,7 +379,7 @@ public class Dock1 : Window {
                     Copy(side); got = l;
                 }
             } catch (Exception) { frame = null; }   // Explorer is restarting
-            Dispatcher.BeginInvoke(new Action(delegate { reading = 0; if (side.Count > 0) blank = 0; else if (blank++ < 5) side = spots.ToList();   // Windows sometimes reports no corners for a moment
+            Dispatcher.BeginInvoke(new Action(delegate { reading = 0; if (Busy) { soon = 2; return; } if (side.Count > 0) blank = 0; else if (blank++ < 5) side = spots.ToList();   // Windows sometimes reports no corners for a moment
                 if (got != null) { places = got.Concat(side.Where(s => s.Id != "BadgeAnchorLargeTicker")).Select(s => new double[] { s.L, s.R }).ToArray(); Take(got, y); spots = side.OrderBy(s => s.L).ToArray(); Sides(); } }));
         });
     }
@@ -449,15 +473,24 @@ public class Dock1 : Window {
         DrawingImage m = new DrawingImage(g); m.Freeze(); return m;
     }
     void Wake() { if (running) return; running = true; before = clock.Elapsed.TotalSeconds; CompositionTarget.Rendering += Draw; }
-    // Icons only move when an app is added to or leaves the taskbar.
+    // Icons move when an app is added to or leaves the taskbar, and while one is dragged.
     void Draw(object sender, EventArgs e) {
-        double now = clock.Elapsed.TotalSeconds, dt = Math.Min(0.05, now - before), near = SystemParameters.ClientAreaAnimation ? 1 - Math.Exp(-dt / 0.07) : 1; before = now; bool still = true;
+        double now = clock.Elapsed.TotalSeconds, dt = Math.Min(0.05, now - before), near = SystemParameters.ClientAreaAnimation ? 1 - Math.Exp(-dt / 0.07) : 1, at = 0; before = now; bool still = true;
+        // Asks for the button itself, as its release can get lost. Escape ends the drag too.
+        if (held && (GetAsyncKeyState(SystemParameters.SwapButtons ? 2 : 1) >= 0 || GetAsyncKeyState(0x1B) < 0)) Let();
+        if (held) {
+            double wide = loose.At.R - loose.At.L; at = mouse / k - grip;
+            if (Slide(icons.Select(o => o.At).ToList(), loose.At, at + wide / 2)) icons.Sort((a, b) => a.At.L.CompareTo(b.At.L));
+            at = Math.Max(icons.First(o => o.At.App).At.L, Math.Min(icons.Last(o => o.At.App).At.R - wide, at));
+        }
         foreach (Icon1 i in icons) {
-            i.L += (i.At.L - i.L) * near; i.R += (i.At.R - i.R) * near; if (Math.Abs(i.At.L - i.L) + Math.Abs(i.At.R - i.R) < 0.1) { i.L = i.At.L; i.R = i.At.R; } else still = false;
+            if (held && i == loose) { i.L = at; i.R = at + i.At.R - i.At.L; still = false; }
+            else { i.L += (i.At.L - i.L) * near; i.R += (i.At.R - i.R) * near; if (Math.Abs(i.At.L - i.L) + Math.Abs(i.At.R - i.R) < 0.1) { i.L = i.At.L; i.R = i.At.R; } else still = false; }
             double size = Math.Round(Rest * k) / k, x = Math.Round((i.L + i.R - size) / 2 * k) / k; i.Place.Matrix = new Matrix(size / 64, 0, 0, size / 64, x, Height - Low - size); Canvas.SetLeft(i.Dot, (i.L + i.R) / 2 - 2); Canvas.SetTop(i.Dot, Height - 6);
         }
-        if (icons.Count > 0) { cut.Rect = new Rect(icons[0].L - 7, 0.8, icons[icons.Count - 1].R - icons[0].L + 14, 46.4); Canvas.SetLeft(edge, cut.Rect.X); Canvas.SetTop(edge, 0.8); edge.Width = cut.Rect.Width; edge.Height = 46.4; }
-        if (still) { running = false; CompositionTarget.Rendering -= Draw; }
+        // The dock's right end keeps to the slot, not to a dragged last icon.
+        if (icons.Count > 0) { Icon1 z = icons[icons.Count - 1]; cut.Rect = new Rect(icons[0].L - 7, 0.8, (z == loose ? z.At.R : z.R) - icons[0].L + 14, 46.4); Canvas.SetLeft(edge, cut.Rect.X); Canvas.SetTop(edge, 0.8); edge.Width = cut.Rect.Width; edge.Height = 46.4; }
+        if (still) { loose = null; running = false; CompositionTarget.Rendering -= Draw; }
     }
 }
 
@@ -532,7 +565,11 @@ public class Grid1 : Window {
     void Fade(double v) { SetLayeredWindowAttributes(handle, 0, (byte)(255 * Math.Max(0, Math.Min(1, v))), 2); }
 
     // Shown once, fully see-through, so the first real opening is as quick as the others.
-    public void Warm() { Show(); Paper(); Refresh(); Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(delegate { if (!open) Hide(); ShowActivated = true; })); }
+    // A little later, as the dock comes first after signing in.
+    public void Warm() {
+        Paper(); Take(); DispatcherTimer t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        t.Tick += delegate { t.Stop(); Show(); Refresh(); Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(delegate { if (!open) Hide(); ShowActivated = true; })); }; t.Start();
+    }
     public void Toggle() { if (open) Shut(); else Pop(); }
     void Pop() {
         open = true; Keys.Open = true; Paper(); box.Text = ""; Fill(); Go(0, false);
@@ -704,13 +741,15 @@ $code += @"
 
 public static class Program {
     [STAThread] public static void Main() {
-        if (Environment.GetCommandLineArgs().Contains("save")) { Apps.Save(); return; }
+        string[] args = Environment.GetCommandLineArgs(); string me = System.Reflection.Assembly.GetExecutingAssembly().Location;
+        if (args.Length > 1 && args[1] == "task" && System.IO.File.GetLastWriteTimeUtc(me) != System.IO.File.GetLastWriteTimeUtc(System.IO.Path.ChangeExtension(me, "ps1"))) return;   // start.js builds it again
+        if (args.Contains("save")) { Apps.Save(); return; }
         using (Mutex one = new Mutex(false, @"Local\AppGrid")) {
             try { if (!one.WaitOne(0)) return; } catch (AbandonedMutexException) { }
             Application app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown }; Grid1 grid = new Grid1(new string[] { $list }, $Columns, $Rows);
             grid.Keys = new Keys1(delegate { grid.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(grid.Toggle)); }); grid.Keys.Look(); grid.Warm(); if ("$Dock" == "True") grid.Dock();
             System.Windows.Forms.NotifyIcon tray = new System.Windows.Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "App Grid", Visible = true, ContextMenuStrip = new System.Windows.Forms.ContextMenuStrip() };
-            tray.ContextMenuStrip.Items.Add("Quit App Grid", null, delegate { app.Shutdown(); });
+            tray.ContextMenuStrip.Items.Add("Quit App Grid", null, delegate { try { System.IO.File.WriteAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AppGrid.quit"), ""); } catch (Exception) { } app.Shutdown(); });
             try { app.Run(); } finally { tray.Dispose(); }
         }
     }
@@ -732,7 +771,10 @@ if ($Test) {
     $apps = [Collections.Generic.List[App1]]::new()
     foreach ($p in @('Zed', 'Zed'), @('Visual Studio Code', 'Microsoft.VisualStudioCode'), @('Command Prompt', '{1AC14E77-02E7}\cmd.exe'), @('Services', '{1AC14E77-02E7}\services.msc'), @('Codec Tool', 'Codec'), @('Barcode', 'Barcode')) { $apps.Add((New-Object App1 -Property @{ Name = $p[0]; Id = $p[1] })) }
     $sorted = [Apps]::Sort($apps, [string[]]('Zed', 'Command Prompt'))
+    $slots = [Collections.Generic.List[Spot]]::new(); foreach ($s in @('StartButton', 0, 10), @('Appid: a', 10, 20), @('Appid: b', 20, 30), @('Appid: c', 30, 50)) { $slots.Add([Dock1]::Make($s[0], '', $s[1], $s[2])) }
+    $a = $slots[1]; $null = [Dock1]::Slide($slots, $a, 99); $there = ($slots | ForEach-Object { "$($_.Id)$($_.L)" }) -join ','; $null = [Dock1]::Slide($slots, $a, -5); $back = ($slots | ForEach-Object { "$($_.Id)$($_.L)" }) -join ','
     $checks = [ordered]@{
+        'dock: a dragged app moves the others'  = $there -eq 'StartButton0,b10,c20,a40' -and $back -eq 'StartButton0,a10,b20,c30'
         'chosen apps first, Windows tools last' = ($sorted.Name -join ',') -eq 'Zed,Command Prompt,Barcode,Codec Tool,Visual Studio Code,Services'
         'search finds by first letters'         = ([Apps]::Find($apps, 'vs code').Name -join ',') -eq 'Visual Studio Code'
         'best match comes first'                = ([Apps]::Find($apps, ' COD ').Name -join ',') -eq 'Codec Tool,Visual Studio Code,Barcode'
